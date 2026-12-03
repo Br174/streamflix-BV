@@ -104,7 +104,25 @@ def newer_verified_reentry_snapshot(pinned: dict, current_loaded: dict[str, str]
     new_key = release_key(new_release)
     return bool(old_key and new_key and new_key > old_key)
 
-def compact_context(loaded: dict[str, str], release: str, short: str, pin_mode: str, event: str, source: str) -> str:
+def resume_write_preflight(root: Path) -> str:
+    """Expose the checkout as a clue, not as proof of the current GitHub ref."""
+    import re
+    try:
+        # A single bounded command; do not make a network request on every chat turn.
+        r = subprocess.run(
+            ["git", "-C", str(root), "rev-parse", "--verify", "HEAD"],
+            text=True, capture_output=True, timeout=0.5, check=False,
+        )
+        if r.returncode != 0:
+            return "LOCAL_HEAD_HINT=UNVERIFIED"
+        head = r.stdout.strip()
+        if re.fullmatch(r"[a-f0-9]{40}", head):
+            return "LOCAL_HEAD_HINT=" + head
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "LOCAL_HEAD_HINT=UNVERIFIED"
+
+def compact_context(loaded: dict[str, str], release: str, short: str, pin_mode: str, event: str, source: str, root: Path) -> str:
     capsule = loaded.get(CAPSULE, "")
     sync = selected_lines(
         loaded.get(".motorlab/MOTORLAB_SYNC_STATE.txt", ""),
@@ -140,6 +158,7 @@ def compact_context(loaded: dict[str, str], release: str, short: str, pin_mode: 
         "\n--- CRITICAL BOOT CAPSULE ---\n" + capsule,
         "\n--- COMPACT PROJECT IDENTITY ---\n" + hook,
         "\n--- COMPACT SYNC STATE ---\n" + sync,
+        "RESUME_WRITE_GATE=read the current Project Continuity ledger and verify the exact GitHub ref/HEAD and ancestry before any resumed write; pinned context and Pollicino are hints. If evidence disagrees, reconcile read-only. " + resume_write_preflight(root),
         "Detailed MotorLab/project modules remain authoritative and must be loaded on demand for the relevant operation; do not assume omitted long-form text is disabled.",
     ]
     context = "\n".join(parts)
@@ -247,7 +266,7 @@ def main() -> int:
         )
     else:
         try:
-            context = compact_context(loaded, release, short, pin_mode, event, source)
+            context = compact_context(loaded, release, short, pin_mode, event, source, root)
         except Exception as exc:
             context = (
                 "MotorLab bootstrap detected a CRITICAL BOOT CAPSULE defect. "
