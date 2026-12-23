@@ -79,6 +79,9 @@ def is_verified_snapshot(loaded: dict[str, str], missing: list[str]) -> bool:
         return False
     import re
     sync = loaded.get(".motorlab/MOTORLAB_SYNC_STATE.txt", "")
+    release = release_from(loaded)
+    if f"RELEASE={release}" not in loaded.get(CAPSULE, "").splitlines():
+        return False
     return bool(re.search(r"^(?:STATE|LOCAL_STATUS)=VERIFIED$", sync, re.MULTILINE))
 
 def explicit_inflight_lock(loaded: dict[str, str]) -> bool:
@@ -102,7 +105,8 @@ def newer_verified_reentry_snapshot(pinned: dict, current_loaded: dict[str, str]
     old_key = release_key(str(pinned.get("release") or release_from(pinned.get("loaded", {}))))
     new_release = release_from(current_loaded)
     new_key = release_key(new_release)
-    return bool(old_key and new_key and new_key > old_key)
+    return bool(old_key and new_key and (new_key > old_key or
+        (new_key == old_key and not is_verified_snapshot(pinned.get("loaded", {}), pinned.get("missing", [])))))
 
 def resume_write_preflight(root: Path) -> str:
     """Expose the checkout as a clue, not as proof of the current GitHub ref."""
@@ -138,7 +142,11 @@ def compact_context(loaded: dict[str, str], release: str, short: str, pin_mode: 
             "MOTORLAB_NATIVE_ENGINE_POLICY=", "MOTORLAB_PROJECT_CHAT_POLICY=",
         ),
     )
-    if any(marker not in capsule for marker in REQUIRED_CAPSULE_MARKERS):
+    required_markers = REQUIRED_CAPSULE_MARKERS
+    version = release_key(release)
+    if version and version[-1] >= 43:
+        required_markers += ("SAFE_STOP=resume", "ALIGNMENT_GUARD=approval")
+    if any(marker not in capsule.splitlines() for marker in required_markers):
         raise ValueError("required full-suite capability markers are missing")
     if f"RELEASE={release}" not in capsule.splitlines():
         raise ValueError("pinned release does not match complete-suite capsule")
@@ -175,6 +183,45 @@ def pin_path(root: Path, session_id: str) -> Path:
     key = hashlib.sha256((str(root) + "\0" + session_id).encode("utf-8")).hexdigest()
     return folder / f"{key}.json"
 
+def git_blob(path: Path) -> str:
+    try:
+        data = path.read_bytes()
+        return hashlib.sha1(f"blob {len(data)}\0".encode("ascii") + data).hexdigest()
+    except OSError:
+        return ""
+
+def r43_local_proof(root: Path, loaded: dict[str, str]) -> list[str]:
+    """Fail closed on mismatched local delivery; remote authority is still required."""
+    import re
+    version = release_key(release_from(loaded))
+    if not version or version[-1] < 43:
+        return []
+    sync = loaded.get(".motorlab/MOTORLAB_SYNC_STATE.txt", "")
+    errors = []
+    if not re.search(r"^(?:STATE|LOCAL_STATUS)=VERIFIED$", sync, re.MULTILINE):
+        errors.append("R43_SYNC_NOT_VERIFIED")
+    capsule = loaded.get(CAPSULE, "")
+    if any(marker not in capsule.splitlines() for marker in ("SAFE_STOP=resume", "ALIGNMENT_GUARD=approval")):
+        errors.append("R43_CAPSULE_RULES_MISSING")
+    if f"RELEASE={release_from(loaded)}" not in capsule.splitlines():
+        errors.append("R43_CAPSULE_RELEASE_MISMATCH")
+    if f"RELEASE={release_from(loaded)}" not in loaded.get(".motorlab/MOTORLAB_LOCAL_CORE.txt", "").splitlines():
+        errors.append("R43_CORE_RELEASE_MISMATCH")
+    fields = {
+        CAPSULE:"R43_CAPSULE_BLOB",
+        ".motorlab/MOTORLAB_LOCAL_CORE.txt":"R43_CORE_BLOB",
+        ".motorlab/MOTORLAB_LOCAL_CORE_LAST_GOOD.txt":"R43_LAST_GOOD_CORE_BLOB",
+        ".codex/hooks/motorlab_boot.py":"R43_BOOT_BLOB",
+        ".motorlab/bootstrap/motorlab_boot.py":"R43_BOOT_BLOB",
+        ".codex/hooks/motorlab_pollicino.py":"R43_SIDECAR_BLOB",
+        ".codex/hooks.json":"R43_HOOKS_BLOB",
+    }
+    for relative, field in fields.items():
+        expected = re.search(r"^" + field + r"=([0-9a-f]{40})$", sync, re.MULTILINE)
+        if not expected or git_blob(root / relative) != expected.group(1):
+            errors.append("R43_BLOB_UNVERIFIED:" + relative)
+    return errors
+
 def snapshot(root: Path) -> tuple[dict[str, str], list[str]]:
     loaded, missing = {}, []
     for relative in REQUIRED:
@@ -183,6 +230,7 @@ def snapshot(root: Path) -> tuple[dict[str, str], list[str]]:
             loaded[relative] = content
         else:
             missing.append(relative)
+    missing.extend(r43_local_proof(root, loaded))
     return loaded, missing
 
 def load_pin(path: Path):
@@ -246,7 +294,15 @@ def main() -> int:
                     old_key = release_key(str(pinned.get("release") or release_from(loaded)))
                     new_key = release_key(release_from(current_loaded))
                     if old_key and new_key and new_key > old_key:
-                        pin_mode = "PIN_REUSED_UPGRADE_PENDING"
+                        if new_key[-1] >= 43 and current_missing:
+                            missing = list(set(missing + current_missing))
+                            pin_mode = "PIN_REUSED_UPGRADE_PROOF_INVALID"
+                        else:
+                            pin_mode = "PIN_REUSED_UPGRADE_PENDING"
+                    elif old_key and new_key == old_key and new_key[-1] >= 43 and current_missing:
+                        # Keep the verified pin, but never authorize writes with mismatched live control files.
+                        missing = list(set(missing + current_missing))
+                        pin_mode = "PIN_REUSED_RUNTIME_PROOF_INVALID"
         else:
             loaded, missing = snapshot(root)
             save_pin(p, root, session_id, loaded, missing)

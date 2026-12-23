@@ -11,15 +11,14 @@ import tempfile
 import time
 import urllib.parse
 import urllib.request
+import uuid
 from pathlib import Path
 
 DEFAULT_BASE = "https://motorlab-state-bridge.brunoverlezza.workers.dev/continuity/v1"
 ACTIVE_EVENTS = {"SessionStart", "UserPromptSubmit", "PostToolUse"}
-TERMINAL_EVENTS = {
-    "Stop": "HANDOFF_COMPLETE",
-    "Interrupt": "CANCELLED_BY_USER",
-    "SessionEnd": "HANDOFF_COMPLETE",
-}
+# A host lifecycle event is not a verified user cancellation or operation completion.
+# Seal only the executor turn; the operation remains resumable.
+TERMINAL_EVENTS = {event: "SAFE_STOP" for event in ("Stop", "Interrupt", "SessionEnd")}
 SHELL_NAMES = {"sh", "bash", "zsh", "dash", "fish", "cmd.exe", "powershell.exe", "pwsh.exe"}
 
 
@@ -413,13 +412,44 @@ def _hook_main() -> int:
     if not project_id:
         return 0
 
-    path = _state_path(session_id)
+    # Local state is keyed by the host chat/session, not the Pollicino
+    # enrollment ID. A controlled terminal seal closes only that enrollment.
+    # A subsequent turn must enroll a new ID, never pulse a sealed session.
+    host_session_id = session_id
+    path = _state_path(host_session_id)
     state = _load_state(path)
+    session_id = str(state.get("session_id") or host_session_id)
+    if event in TERMINAL_EVENTS and not state:
+        return 0
+    rotating = bool(state.get("session_id") and state.get("turn_active") is False
+                    and event in ACTIVE_EVENTS)
+    if rotating and event == "PostToolUse":
+        return 0
     head, _ = _git_snapshot(cwd)
     runtime_head = os.environ.get("MOTORLAB_SOURCE_HEAD", "").strip() or head
     proof_head = _local_proof_head(cwd) or runtime_head
     operation_id = _safe_id(os.environ.get("MOTORLAB_OPERATION_ID", "").strip() or str(state.get("operation_id") or ""))
     context = None
+
+    if rotating:
+        # Even if the prior seal response was lost, let the existing Worker
+        # enrollment guard decide whether the old lease has ended. Do not
+        # replace the old state or send a new pulse until enrollment succeeds.
+        candidate = _safe_id(f"{host_session_id[:80]}:turn-{uuid.uuid4().hex}")
+        enrolled = _enroll(project_id, candidate, proof_head)
+        if not isinstance(enrolled, dict):
+            return 0
+        enrolled_operation = _safe_id(str(enrolled.get("operation_id") or ""))
+        token = str(enrolled.get("session_token") or "")
+        if (not enrolled_operation or enrolled_operation != operation_id
+                or enrolled.get("session_id") != candidate
+                or enrolled.get("project_id") != project_id or not token):
+            return 0
+        session_id = candidate
+        state["session_token"] = token
+        state["token_expires_at"] = enrolled.get("token_expires_at")
+        state.pop("terminal_confirmed", None)
+        context = enrolled.get("context") if isinstance(enrolled.get("context"), dict) else None
 
     if _secret() and not operation_id:
         discovered = _discover_operation(project_id, proof_head)
@@ -446,12 +476,12 @@ def _hook_main() -> int:
         "cwd": cwd,
         "host_pid": _host_pid(),
         "transcript_path": payload.get("transcript_path"),
-        "canonical_chat_ref": os.environ.get("MOTORLAB_CANONICAL_CHAT_REF") or None,
-        "source_ref": os.environ.get("MOTORLAB_SOURCE_REF") or (context or {}).get("source_ref") or None,
+        "canonical_chat_ref": os.environ.get("MOTORLAB_CANONICAL_CHAT_REF") or state.get("canonical_chat_ref"),
+        "source_ref": os.environ.get("MOTORLAB_SOURCE_REF") or (context or {}).get("source_ref") or state.get("source_ref"),
         "source_head": runtime_head or (context or {}).get("source_head") or None,
         "proof_head": proof_head or None,
-        "phase": os.environ.get("MOTORLAB_PHASE") or (context or {}).get("phase") or None,
-        "next_action": os.environ.get("MOTORLAB_NEXT_ACTION") or None,
+        "phase": os.environ.get("MOTORLAB_PHASE") or (context or {}).get("phase") or state.get("phase"),
+        "next_action": os.environ.get("MOTORLAB_NEXT_ACTION") or state.get("next_action"),
         "updated_at": time.time(),
     })
 
@@ -463,17 +493,26 @@ def _hook_main() -> int:
             state["last_completed_action"] = str(payload.get("tool_name") or "tool")
         _save_state(path, state)
         first_pulse = _send_pulse(state)
-        state["initial_pulse_ok"] = isinstance(first_pulse, dict)
+        state["initial_pulse_ok"] = (isinstance(first_pulse, dict)
+                                     and first_pulse.get("session_id") == session_id
+                                     and first_pulse.get("liveness_state") == "ALIVE")
         state["initial_pulse_at"] = time.time() if state["initial_pulse_ok"] else None
         _save_state(path, state)
-        _ensure_daemon(path, state)
+        if state["initial_pulse_ok"]:
+            _ensure_daemon(path, state)
         return 0
 
     terminal = TERMINAL_EVENTS[event]
+    if state.get("turn_active") is False and state.get("terminal_confirmed"):
+        return 0
     state["turn_active"] = False
     state["current_action"] = event
     _save_state(path, state)
-    _send_seal(state, terminal)
+    seal_result = _send_seal(state, terminal)
+    state["terminal_confirmed"] = (isinstance(seal_result, dict)
+                                   and seal_result.get("session_id") == session_id
+                                   and seal_result.get("terminal_seal") == terminal)
+    _save_state(path, state)
     return 0
 
 
