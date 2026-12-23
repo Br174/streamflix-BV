@@ -1,6 +1,6 @@
 MOTORLAB CRITICAL BOOT CAPSULE V1
 STATUS=MANDATORY_FIRST_CONTEXT
-RELEASE=2026.12.03-r42
+RELEASE=2026.12.23-r43
 
 ACTIVATION
 ALL_PROJECTS_MOTORLAB=required
@@ -35,14 +35,14 @@ VISIBLE_CONTROL_POINT_PROGRESS=required
 VISUAL_STATUS
 🎆=Azione completata
 ⚡=Risveglio / recupero
-✅=Problema risolto only after root-cause closure
+✅=Problema risolto (causa chiusa)
 👍🏻=Procede tutto bene
 ⚠️=Piccolo problema risolvibile
 🧭=Cambiare approccio
 🛑=Stop di sicurezza / blocco reale
 ♻️=Una parte va rifatta
-💀=Tutto da rifare only with strong evidence
-💯=Conclusione definitiva only at full verified completion
+💀=Tutto da rifare (prove forti)
+💯=Conclusione definitiva (tutto verificato)
 🔍=Ricerca soluzione
 🧩=Compatibile
 🐢=Lentezza rilevata
@@ -71,6 +71,7 @@ POLLICINO=required_external_control_plane
 POLLICINO_IN_APP_CODE=forbidden
 WATCHDOG=required
 RESUME_RECOVERY=required
+SAFE_STOP=resume
 CHECKPOINT=required
 PROGRESS_FINGERPRINT=required_when_supported
 TERMINAL_SEAL=required_when_supported
@@ -78,6 +79,7 @@ RESUME_READY=required_when_supported
 SINGLE_WRITER=required
 ROOT_CAUSE_CLOSURE=required
 CHANGE_COMPATIBILITY_GUARD=required
+ALIGNMENT_GUARD=approval
 RULE_RETIREMENT_PROOF=required
 ONE_RESPONSIBILITY_ONE_ACTIVE_COORDINATOR=required
 ARTIFACT_APK
